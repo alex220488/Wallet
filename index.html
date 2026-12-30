@@ -31,7 +31,7 @@ textarea{width:100%;height:120px}
 </style>
 </head>
 <body>
-<div class="row" style="margin-bottom:8px"><button id="vMain" class="on">Операции</button><button id="vSave">Сбережения</button></div>
+<div class="row" style="margin-bottom:8px"><button id="vMain" class="on">Операции</button><button id="vSave">Сбережения</button><button id="vDebt">Долги</button></div>
 <div class="row nav"><button id="prev" aria-label="Предыдущий месяц">‹</button><b id="month"></b><button id="next" aria-label="Следующий месяц">›</button></div>
 <div class="mut" style="text-align:center;margin-top:10px" id="balName"></div><div id="bal" style="margin-top:0"></div><div id="wealth" style="text-align:center;margin-bottom:8px"></div><div id="sum"></div><div id="ratio"></div>
 <form id="form">
@@ -40,15 +40,20 @@ textarea{width:100%;height:120px}
   <div id="cats"></div>
   <input id="src" maxlength="30" placeholder="Или свой источник: клиент, аренда…" hidden>
   <div class="row"><input id="note" maxlength="60" placeholder="Комментарий"><input id="date" type="date"></div>
+  <label id="regL"><input type="checkbox" id="reg"> Добавить в регулярные платежи</label>
+  <button type="button" id="cancel" hidden>Отменить изменение</button>
   <button id="save" disabled>Загрузка…</button>
 </form>
 <div id="msg" role="status"></div>
-<div id="stats"><h2>Доходы по источникам</h2><div id="bySrc"></div>
+<div id="goalBox"><h2>Цели</h2><div id="goals"></div><div class="row"><input id="gName" maxlength="30" placeholder="Отпуск"><input id="gSum" inputmode="decimal" placeholder="Сумма"><button id="gAdd">Добавить</button></div></div>
+<div id="debtBox"><h2>Кто кому должен</h2><div id="debts"></div></div>
+<div id="stats"><div id="regBox"><h2>Регулярные платежи</h2><div id="regs"></div></div>
+<h2>Сравнение с прошлым месяцем</h2><div id="cmp"></div><h2>Доходы по источникам</h2><div id="bySrc"></div>
 <h2>Расходы по категориям</h2><div id="byCat"></div>
 <h2>Последние 6 месяцев</h2><div id="chart"></div></div>
-<h2>Операции</h2><div id="list"></div>
+<h2>Операции</h2><input id="q" type="search" placeholder="Поиск по всей истории" style="width:100%"><div id="list"></div>
 <h2>Настройки</h2>
-<div class="row"><select id="cur"><option>zł</option><option>₴</option><option>₽</option><option>€</option><option>$</option><option>₸</option><option>Br</option></select><button id="csv">Копировать CSV</button></div>
+<div class="row"><select id="cur"><option>zł</option><option value="₴">UAH ₴</option><option>₽</option><option>€</option><option>$</option><option>₸</option><option>Br</option></select><button id="csv">Копировать CSV</button></div>
 <div id="out"></div>
 <script>
 const tg=window.Telegram&&Telegram.WebApp, $=id=>document.getElementById(id);
@@ -96,7 +101,7 @@ function balances(d){
   const days={};
   for(const m in d)for(const x of d[m]){
     const k=m+'_'+String(x[5]).padStart(2,'0'), v=days[k]||(days[k]=[0,0]);
-    v[0]+=x[1]==='in'||x[1]==='take'?x[2]:-x[2];
+    v[0]+=['in','take','back','borrow'].includes(x[1])?x[2]:-x[2];
     v[1]+=x[1]==='save'?x[2]:x[1]==='take'?-x[2]:0;
   }
   let free=0,saved=0;
@@ -112,80 +117,149 @@ function problem(before,after){
     if(n[2]<Math.min(0,o[2]))return `В сбережениях на ${day} не хватает ${fmt(-n[2])}.`;
   }
 }
-function change(m,fn,ok){
+const DEBT={lend:'Я дал в долг',back:'Мне вернули',borrow:'Я взял в долг',repay:'Я вернул'};
+let X={goals:[],regs:[]}, editing=null, ready=false;
+const all=d=>Object.keys(d).flatMap(m=>d[m].map(x=>({m,x,day:m+'_'+String(x[5]).padStart(2,'0')})));
+const num=v=>Math.round(parseFloat(v.replace(/\s/g,'').replace(',','.'))*100);
+// Долги по людям на конец каждого дня: вернуть больше, чем должны, нельзя
+function debtState(d){
+  const who={}, days={};let bad='';
+  all(d).filter(e=>DEBT[e.x[1]]).forEach(e=>(days[e.day]=days[e.day]||[]).push(e.x));
+  for(const k of Object.keys(days).sort()){
+    for(const x of days[k]){
+      const p=who[x[3]]||(who[x[3]]=[0,0]);
+      if(x[1]==='lend')p[0]+=x[2];if(x[1]==='back')p[0]-=x[2];
+      if(x[1]==='borrow')p[1]+=x[2];if(x[1]==='repay')p[1]-=x[2];
+    }
+    for(const n in who)if(who[n][0]<0||who[n][1]<0)bad=bad||`Возврат больше долга (${n}).`;
+  }
+  return {who,bad};
+}
+function change(make,ok){
   queue=queue.then(async()=>{
-    const old=data[m]||[];
-    const next=fn(old), bad=problem(data,{...data,[m]:next});
-    if(bad){say(bad);render();return}
-    data[m]=next;
-    try{await persist(m);say(ok)}catch(e){data[m]=old;say('Не сохранилось. Проверьте интернет и повторите.')}
-    render();
-  });
+    const patch=make(), next={...data,...patch}, bad=problem(data,next)||debtState(next).bad;
+    if(bad){say(bad);return false}
+    const old={};for(const m in patch)old[m]=data[m]||[];
+    Object.assign(data,patch);
+    try{for(const m in patch)await persist(m);say(ok);return true}
+    catch(e){Object.assign(data,old);try{for(const m in old)await persist(m)}catch(_){}say('Не сохранилось. Проверьте интернет и историю.');return false}
+  }).then(done=>{render();return done});
   return queue;
 }
+async function saveX(next){
+  if(!ready)return false;
+  const v=JSON.stringify(next);
+  if(v.length>4096){say('Слишком много целей и платежей. Удалите лишние.');return false}
+  try{cloud?await call('setItem','x',v):localStorage.setItem('walletX',v)}catch(e){say('Не сохранилось.');return false}
+  X=next;render();return true;
+}
 function form(){
-  const sv=type==='save'||type==='take';
+  const sv=type==='save'||type==='take', db=!!DEBT[type];
+  $('tOut').parentNode.hidden=db;
   $('tOut').textContent=sv?'Отложить':'Расход';$('tIn').textContent=sv?'Снять':'Доход';
   $('tOut').className=type==='out'||type==='save'?'on':'';$('tIn').className=type==='in'||type==='take'?'on':'';
-  $('cats').hidden=sv;$('stats').hidden=sv;$('vMain').className=sv?'':'on';$('vSave').className=sv?'on':'';
+  $('vMain').className=type==='out'||type==='in'?'on':'';$('vSave').className=sv?'on':'';$('vDebt').className=db?'on':'';
+  $('stats').hidden=sv||db;$('goalBox').hidden=!sv;$('debtBox').hidden=!db;
+  $('src').hidden=sv;$('src').placeholder=db?'Имя человека':type==='in'?'Или свой источник':'Или своя категория';
+  $('cats').hidden=sv;$('regL').hidden=type!=='out'||!!editing;$('cancel').hidden=!editing;
+  const own=all(data).filter(e=>e.x[1]===type).map(e=>e.x[3]);
+  $('cats').innerHTML=(db?Object.entries(DEBT):[...new Set([...(CATS[type]||[]),...own])].map(c=>[c,c])).map(([k,c])=>`<button type="button" data-k="${esc(k)}" class="${k===(db?type:cat)?'on':''}">${esc(c)}</button>`).join('');
   $('save').className=type;
-  $('save').textContent={out:'Записать расход',in:'Записать доход',save:'Отложить в сбережения',take:'Вернуть из сбережений'}[type];
-  $('src').hidden=type!=='in';
-  const used=type==='in'?Object.values(data).flat().filter(x=>x[1]==='in').map(x=>x[3]):[];
-  $('cats').innerHTML=[...new Set([...(CATS[type]||[]),...used])].map(c=>`<button type="button" class="${c===cat?'on':''}">${esc(c)}</button>`).join('');
+  $('save').textContent=!ready?'Загрузка…':editing?'Сохранить изменения':'Записать';
 }
+const line=(name,right,extra='')=>`<div class="item"><span>${name}</span><b>${right}</b>${extra}</div>`;
 function render(){
-  const m=key(view), i=total(m,'in'), o=total(m,'out'), list=data[m]||[];
+  const m=key(view), i=total(m,'in'), o=total(m,'out'), sv=type==='save'||type==='take', db=!!DEBT[type];
+  const b=balances(data).pop()||['',0,0];
   $('month').textContent=view.toLocaleDateString('ru-RU',{month:'long',year:'numeric'});
-  const all=balances(data).pop()||['',0,0], sv=type==='save'||type==='take';
   $('balName').textContent=sv?'В сбережениях':'Свободные деньги';
-  $('bal').textContent=fmt(all[sv?2:1]);
-  $('wealth').textContent=(sv?'Свободно: '+fmt(all[1]):'В сбережениях: '+fmt(all[2]))+'. Всего: '+fmt(all[1]+all[2]);
+  $('bal').textContent=fmt(b[sv?2:1]);
+  $('wealth').textContent=(sv?'Свободно: '+fmt(b[1]):'В сбережениях: '+fmt(b[2]))+'. Всего: '+fmt(b[1]+b[2]);
   $('sum').innerHTML=sv?`За месяц отложено ${fmt(total(m,'save'))}, снято ${fmt(total(m,'take'))}`:`<span class="in">+${fmt(i)}</span> &nbsp; <span class="out">−${fmt(o)}</span>`;
-  $('ratio').hidden=sv;
+  $('ratio').hidden=sv||db;
   $('ratio').innerHTML=i?`<i style="width:${Math.min(100,o/i*100)}%;background:var(--out)"></i>`:'';
-  const s={};list.filter(x=>x[1]==='in').forEach(x=>s[x[3]]=(s[x[3]]||0)+x[2]);
-  $('bySrc').innerHTML=Object.entries(s).sort((a,b)=>b[1]-a[1]).map(([c,v])=>`<div class="row"><span>${esc(c)}</span><span style="text-align:right">${fmt(v)}, ${Math.round(v/i*100)}%</span></div><div class="bar" style="width:${v/i*100}%;background:var(--in)"></div>`).join('')||'<div class="mut">Пока нет доходов.</div>';
-  const g={};list.filter(x=>x[1]==='out').forEach(x=>g[x[3]]=(g[x[3]]||0)+x[2]);
-  $('byCat').innerHTML=Object.entries(g).sort((a,b)=>b[1]-a[1]).map(([c,v])=>`<div class="row"><span>${c}</span><span style="text-align:right">${fmt(v)}, ${Math.round(v/o*100)}%</span></div><div class="bar" style="width:${v/o*100}%"></div>`).join('')||'<div class="mut">Пока нет расходов.</div>';
-  const ms=[5,4,3,2,1,0].map(n=>new Date(view.getFullYear(),view.getMonth()-n,1));
-  const max=Math.max(1,...ms.flatMap(d=>[total(key(d),'in'),total(key(d),'out')]));
-  $('chart').innerHTML=ms.map(d=>`<div><p>${['in','out'].map(t=>`<i style="height:${total(key(d),t)/max*100}%;background:var(--${t})"></i>`).join('')}</p>${d.toLocaleDateString('ru-RU',{month:'short'})}</div>`).join('');
-  $('list').innerHTML=list.filter(x=>!sv||x[1]==='save'||x[1]==='take').sort((a,b)=>b[5]-a[5]||b[0]-a[0]).map(x=>`<div class="item"><span>${esc(x[3])}<br><small class="mut">${x[5]} число${x[4]?', '+esc(x[4]):''}</small></span><b class="${x[1]}">${x[1]==='in'?'+':x[1]==='out'?'−':''}${fmt(x[2])}</b><button data-id="${x[0]}" aria-label="Удалить">✕</button></div>`).join('')||'<div class="mut">Добавьте первую операцию выше.</div>';
+  const group=(mm,t)=>(data[mm]||[]).filter(x=>x[1]===t).reduce((g,x)=>(g[x[3]]=(g[x[3]]||0)+x[2],g),{});
+  const bars=(g,sum,color)=>Object.entries(g).sort((a,c)=>c[1]-a[1]).map(([c,v])=>`<div class="row"><span>${esc(c)}</span><span style="text-align:right">${fmt(v)}, ${Math.round(v/sum*100)}%</span></div><div class="bar" style="width:${v/sum*100}%;background:var(--${color})"></div>`).join('')||'<div class="mut">Пока пусто.</div>';
+  const g=group(m,'out'), prev=key(new Date(view.getFullYear(),view.getMonth()-1,1)), pg=group(prev,'out');
+  $('bySrc').innerHTML=bars(group(m,'in'),i,'in');$('byCat').innerHTML=bars(g,o,'out');
+  const diff=(a,c)=>`<span class="${a>c?'out':'in'}">${a>c?'+':a<c?'−':''}${fmt(Math.abs(a-c))}</span>`;
+  $('cmp').innerHTML=data[prev]&&data[prev].length?line('Все расходы',diff(o,total(prev,'out')))+[...new Set([...Object.keys(g),...Object.keys(pg)])].map(c=>line(esc(c),diff(g[c]||0,pg[c]||0))).join(''):'<div class="mut">За прошлый месяц записей нет.</div>';
+  $('regBox').hidden=!X.regs.length;
+  $('regs').innerHTML=X.regs.map(x=>line(esc(x[1]),fmt(x[2]),`<button data-pay="${x[0]}">Записать</button><button data-del="${x[0]}">✕</button>`)).join('');
+  // Цели заполняются из реальных сбережений по очереди
+  let left=Math.max(0,b[2]);
+  $('goals').innerHTML=X.goals.map(x=>{const have=Math.min(left,x[2]);left-=have;return line(esc(x[1]),`${fmt(have)} из ${fmt(x[2])}`,`<button data-del="${x[0]}">✕</button>`)+`<div class="bar" style="width:${have/x[2]*100}%;background:var(--in)"></div>`}).join('')||'<div class="mut">Добавьте первую цель.</div>';
+  $('debts').innerHTML=Object.entries(debtState(data).who).flatMap(([n,[a,c]])=>[a&&line(esc(n)+' должен мне',fmt(a)),c&&line('Я должен: '+esc(n),fmt(c))].filter(Boolean)).join('')||'<div class="mut">Долгов нет.</div>';
+  const q=$('q').value.trim().toLowerCase();
+  const list=all(data).filter(e=>q?[e.x[3],e.x[4],DEBT[e.x[1]]||'',String(e.x[2]/100)].join(' ').toLowerCase().includes(q):e.m===m&&(!sv||e.x[1]==='save'||e.x[1]==='take')&&(!db||DEBT[e.x[1]])).sort((a,c)=>c.day.localeCompare(a.day)||c.x[0]-a.x[0]).slice(0,200);
+  $('list').innerHTML=list.map(({m,x,day})=>`<div class="item"><span>${esc(x[3])}<br><small class="mut">${day.split('_').reverse().join('.')}${DEBT[x[1]]?', '+DEBT[x[1]]:''}${x[4]?', '+esc(x[4]):''}</small></span><b class="${x[1]}">${['in','back','borrow'].includes(x[1])?'+':x[1]==='save'||x[1]==='take'?'':'−'}${fmt(x[2])}</b><button data-m="${m}" data-edit="${x[0]}" aria-label="Изменить">✎</button><button data-m="${m}" data-del="${x[0]}" aria-label="Удалить">✕</button></div>`).join('')||'<div class="mut">Ничего нет.</div>';
 }
-function setType(t){type=t;cat=CATS[t]?CATS[t][0]:t==='save'?'🏦 В сбережения':'↩️ Из сбережений';$('src').value='';say('');form();render()}
+function reset(){editing=null;$('amount').value=$('note').value=$('src').value='';$('reg').checked=false;$('date').value=today()}
+function setType(t){type=t;cat=CATS[t]?CATS[t][0]:t==='save'?'🏦 В сбережения':t==='take'?'↩️ Из сбережений':'';say('');form();render()}
+const debtTab=()=>!!DEBT[type];
 $('tOut').onclick=()=>setType(type==='out'||type==='in'?'out':'save');
 $('tIn').onclick=()=>setType(type==='out'||type==='in'?'in':'take');
-$('vMain').onclick=()=>setType('out');
-$('vSave').onclick=()=>setType('save');
-$('cats').onclick=e=>{if(e.target.tagName==='BUTTON'){cat=e.target.textContent;$('src').value='';form()}};
+for(const [id,t] of [['vMain','out'],['vSave','save'],['vDebt','lend']])$(id).onclick=()=>{reset();setType(t)};
+$('cancel').onclick=()=>{reset();form()};
+$('cats').onclick=e=>{const k=e.target.dataset.k;if(!k)return;if(debtTab())type=k;else{cat=k;$('src').value=''}form()};
 $('form').onsubmit=async e=>{
   e.preventDefault();
-  const c=Math.round(parseFloat($('amount').value.replace(/\s/g,'').replace(',','.'))*100), d=$('date').value;
+  const c=num($('amount').value), d=$('date').value, own=$('src').value.trim(), name=debtTab()?own:own||cat;
   if(!(c>0)||!d)return say('Введите сумму и дату.');
-  const m=d.slice(0,7).replace('-','_'), entry=[Date.now(),type,c,(type==='in'&&$('src').value.trim())||cat,$('note').value.trim(),+d.slice(8)];
-  view=new Date(+d.slice(0,4),+d.slice(5,7)-1,1);
+  if(!name)return say('Введите имя.');
+  const m=d.slice(0,7).replace('-','_'), was=editing, entry=[was?was.id:Date.now(),type,c,name,$('note').value.trim(),+d.slice(8)], reg=$('reg').checked&&type==='out'&&!was;
   $('save').disabled=true;
-  await change(m,l=>[...l,entry],'Записано');
+  const done=await change(()=>{
+    const patch={};
+    if(was)patch[was.m]=data[was.m].filter(x=>x[0]!==was.id);
+    patch[m]=[...(patch[m]||data[m]||[]),entry];
+    return patch;
+  },'Записано');
   $('save').disabled=false;
-  if((data[m]||[]).includes(entry)){$('amount').value='';$('note').value='';cat=entry[3];$('src').value='';form()}
+  if(!done)return;
+  view=new Date(+d.slice(0,4),+d.slice(5,7)-1,1);
+  if(reg)await saveX({...X,regs:[...X.regs,[entry[0],entry[4]||name,c,name]]});
+  if(!debtTab())cat=name;
+  reset();form();render();
 };
+const confirmTap=b=>{if(b.textContent!=='✕')return true;b.textContent='Удалить?';setTimeout(()=>b.textContent='✕',3000);return false};
 $('list').onclick=e=>{
   const b=e.target.closest('button');if(!b)return;
-  if(b.textContent==='✕'){b.textContent='Удалить?';setTimeout(()=>b.textContent='✕',3000);return}
-  change(key(view),l=>l.filter(x=>x[0]!==+b.dataset.id),'Удалено');
+  const m=b.dataset.m;
+  if(b.dataset.edit){
+    const x=data[m].find(x=>x[0]===+b.dataset.edit);
+    reset();editing={m,id:x[0]};setType(x[1]);cat=x[3];
+    $('src').value=debtTab()?x[3]:'';$('amount').value=x[2]/100;$('note').value=x[4];
+    $('date').value=m.replace('_','-')+'-'+String(x[5]).padStart(2,'0');
+    form();$('form').scrollIntoView();return;
+  }
+  if(confirmTap(b)){if(editing){reset();form()}change(()=>({[m]:data[m].filter(x=>x[0]!==+b.dataset.del)}),'Удалено')}
 };
+$('regs').onclick=e=>{
+  const b=e.target.closest('button');if(!b)return;
+  if(b.dataset.del){if(confirmTap(b))saveX({...X,regs:X.regs.filter(x=>x[0]!==+b.dataset.del)});return}
+  const x=X.regs.find(x=>x[0]===+b.dataset.pay), d=today(), m=d.slice(0,7).replace('-','_');
+  b.disabled=true;view=new Date(+d.slice(0,4),+d.slice(5,7)-1,1);
+  change(()=>({[m]:[...(data[m]||[]),[Date.now(),'out',x[2],x[3],x[1],+d.slice(8)]]}),'Платёж записан');
+};
+$('goals').onclick=e=>{const b=e.target.closest('button');if(b&&confirmTap(b))saveX({...X,goals:X.goals.filter(x=>x[0]!==+b.dataset.del)})};
+$('gAdd').onclick=async()=>{
+  const n=$('gName').value.trim(), c=num($('gSum').value);
+  if(!n||!(c>0))return say('Введите название и сумму цели.');
+  if(await saveX({...X,goals:[...X.goals,[Date.now(),n,c]]}))$('gName').value=$('gSum').value='';
+};
+$('q').oninput=render;
 $('prev').onclick=()=>{view.setMonth(view.getMonth()-1);render()};
 $('next').onclick=()=>{view.setMonth(view.getMonth()+1);render()};
 $('cur').onchange=async()=>{cur=$('cur').value;render();try{cloud?await call('setItem','cur',cur):localStorage.setItem('cur',cur)}catch(e){say('Валюта не сохранилась.')}};
 $('csv').onclick=async()=>{
   const q=s=>'"'+s.replace(/"/g,'""').replace(/^[=+\-@]/,"'$&")+'"';
-  const text='Дата;Тип;Сумма;Категория;Комментарий\n'+Object.keys(data).sort().flatMap(m=>data[m].map(x=>[m.replace('_','-')+'-'+String(x[5]).padStart(2,'0'),{in:'доход',out:'расход',save:'в сбережения',take:'из сбережений'}[x[1]],String(x[2]/100).replace('.',','),q(x[3]),q(x[4])].join(';'))).join('\n');
+  const text='Дата;Тип;Сумма;Категория;Комментарий\n'+Object.keys(data).sort().flatMap(m=>data[m].map(x=>[m.replace('_','-')+'-'+String(x[5]).padStart(2,'0'),({in:'доход',out:'расход',save:'в сбережения',take:'из сбережений',...DEBT})[x[1]],String(x[2]/100).replace('.',','),q(x[3]),q(x[4])].join(';'))).join('\n');
   try{await navigator.clipboard.writeText(text);say('CSV скопирован')}
   catch(e){const t=document.createElement('textarea');t.value=text;$('out').replaceChildren(t);t.select();say('Скопируйте текст из поля внизу.')}
 };
 $('date').value=today();form();render();
-load().then(()=>{$('cur').value=cur;$('save').disabled=false;form();render()})
+load().then(async()=>{X=JSON.parse((cloud?await call('getItem','x'):localStorage.getItem('walletX'))||'null')||X;ready=true;$('cur').value=cur;$('save').disabled=false;form();render()})
   .catch(()=>{$('save').textContent='Ошибка загрузки';say('Не удалось загрузить данные. Закройте и откройте снова.')});
 </script>
 </body>
